@@ -8,35 +8,39 @@ use App\Traits\ApiResponse;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\DB;
-use Tymon\JWTAuth\Facades\JWTAuth;
-use Tymon\JWTAuth\Exceptions\JWTException;
-use Illuminate\Support\Str;
-use App\Mail\OtpSend;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
+use Tymon\JWTAuth\Exceptions\JWTException;
+use Tymon\JWTAuth\Facades\JWTAuth;
 
 class AuthController extends Controller
 {
     use ApiResponse;
 
+    // =====================================================
+    // CUSTOMER SIGNUP
+    // =====================================================
     public function signup(Request $request)
     {
         $validator = Validator::make(
             $request->all(),
             [
-                'name'     => 'nullable|string|max:100',
-                'email'    => 'required|email|max:255|unique:users,email',
-                'password' => 'required|string|min:6|confirmed',
+                'first_name' => 'required|string|max:50',
+                'last_name'  => 'required|string|max:50',
+                'email'      => 'required|email|max:255|unique:users,email',
+                'password'   => 'required|string|min:6|confirmed',
             ],
             [
-                'email.required'     => 'Email is required',
-                'email.email'        => 'Email must be valid',
-                'email.unique'       => 'Email already exists',
-                'password.required'  => 'Password is required',
-                'password.min'       => 'Password must be at least 6 characters',
-                'password.confirmed' => 'Password confirmation does not match',
+                'first_name.required' => 'First name is required',
+                'last_name.required'  => 'Last name is required',
+                'email.required'      => 'Email is required',
+                'email.email'         => 'Email must be valid',
+                'email.unique'        => 'Email already exists',
+                'password.required'   => 'Password is required',
+                'password.min'        => 'Password must be at least 6 characters',
+                'password.confirmed'  => 'Password confirmation does not match',
             ]
         );
 
@@ -44,39 +48,28 @@ class AuthController extends Controller
             return $this->error($validator->errors(), $validator->errors()->first(), 422);
         }
 
-        // Create user
-        $user = User::create([
-            'name'          => $request->name ?? null,
-            'email'         => $request->email,
-            'password'      => bcrypt($request->password),
-            'status'        => 'active',
-            'last_login_at' => now(),
+        $user = User::query()->create([
+            'name'           => trim($request->first_name . ' ' . $request->last_name),
+            'email'          => $request->email,
+            'password'       => bcrypt($request->password),
+            'login_provider' => 'email',
+            'is_guest'       => false,
+            'status'         => 'pending', // becomes active once OTP is verified
         ]);
 
-        // Assign default role
-        $user->assignRole('user');
+        $user->assignRole('customer');
 
-        // JWT login
-        $token = Auth::guard('api')->attempt([
-            'email'    => $request->email,
-            'password' => $request->password,
-        ]);
-
-        if (!$token) {
-            return $this->error([], 'Registration successful but token generation failed', 500);
-        }
+        $this->issueOtp($user);
 
         return $this->success([
-            'id'     => $user->id,
-            'token'  => $token,
-            'name'   => $user->name ?? '',
-            'email'  => $user->email,
-            'role'   => $user->getRoleNames()->first(),
-            'status' => $user->status,
-        ], 'Registration successful', 200);
+            'email' => $user->email,
+        ], 'Account created. Please verify your email with the OTP we sent.', 200);
     }
 
 
+    // =====================================================
+    // CUSTOMER SIGNIN
+    // =====================================================
     public function signin(Request $request)
     {
         $validator = Validator::make(
@@ -84,6 +77,7 @@ class AuthController extends Controller
             [
                 'email'    => 'required|email',
                 'password' => 'required|string|min:6',
+                'remember' => 'nullable|boolean',
             ],
             [
                 'email.required'    => 'Email is required',
@@ -96,19 +90,34 @@ class AuthController extends Controller
             return $this->error($validator->errors(), $validator->errors()->first(), 422);
         }
 
-        $credentials = $request->only('email', 'password');
+        $user = User::query()->where('email', $request->email)->first();
 
-        $token = Auth::guard('api')->attempt($credentials);
+        // Reject if the email belongs to a dealer/admin trying the customer screen
+        if (!$user || !$user->hasRole('customer')) {
+            return $this->error([], 'Invalid email or password', 401);
+        }
+
+        if ($request->boolean('remember')) {
+            JWTAuth::factory()->setTTL(60 * 24 * 30); // 30 days, for "Keep me signed in"
+        }
+
+        $token = Auth::guard('api')->attempt($request->only('email', 'password'));
 
         if (!$token) {
             return $this->error([], 'Invalid email or password', 401);
         }
 
-        $user = Auth::guard('api')->user();
+        if ($user->status === 'banned') {
+            Auth::guard('api')->logout();
+            return $this->error([], 'Your account has been banned.', 403);
+        }
 
-        $user->update([
-            'last_login_at' => now(),
-        ]);
+        if ($user->status === 'pending') {
+            Auth::guard('api')->logout();
+            return $this->error(['email' => $user->email], 'Please verify your email before signing in.', 403);
+        }
+
+        $user->update(['last_login_at' => now()]);
 
         return $this->success([
             'id'       => $user->id,
@@ -122,18 +131,139 @@ class AuthController extends Controller
     }
 
 
+    // =====================================================
+    // GUEST LOGIN — creates a real user row immediately
+    // =====================================================
+    public function guestLogin(Request $request)
+    {
+        $user = User::query()->create([
+            'name'           => 'Guest User',
+            'email'          => 'guest_' . Str::uuid() . '@guest.dealerlink.local',
+            'password'       => bcrypt(Str::random(32)),
+            'login_provider' => 'guest',
+            'is_guest'       => true,
+            'status'         => 'active',
+            'last_login_at'  => now(),
+        ]);
 
+        $user->assignRole('customer');
+
+        $token = Auth::guard('api')->login($user);
+
+        return $this->success([
+            'id'       => $user->id,
+            'token'    => $token,
+            'is_guest' => true,
+            'role'     => $user->getRoleNames()->first(),
+        ], 'Guest session started', 200);
+    }
+
+
+    // =====================================================
+    // CLAIM GUEST ACCOUNT — guest sets real email/password later
+    // =====================================================
+    public function completeGuestAccount(Request $request)
+    {
+        $user = Auth::guard('api')->user();
+
+        if (!$user || !$user->is_guest) {
+            return $this->error([], 'Only guest accounts can be completed', 403);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'name'     => 'required|string|max:100',
+            'email'    => 'required|email|max:255|unique:users,email,' . $user->id,
+            'phone'    => 'nullable|string|max:20',
+            'password' => 'required|string|min:6|confirmed',
+        ]);
+
+        if ($validator->fails()) {
+            return $this->error($validator->errors(), $validator->errors()->first(), 422);
+        }
+
+        $user->update([
+            'name'           => $request->name,
+            'email'          => $request->email,
+            'phone'          => $request->phone,
+            'password'       => bcrypt($request->password),
+            'is_guest'       => false,
+            'login_provider' => 'email',
+            'status'         => 'pending',
+        ]);
+
+        $this->issueOtp($user);
+
+        return $this->success(['email' => $user->email], 'Profile completed. Please verify your email.', 200);
+    }
+
+
+    // =====================================================
+    // VERIFY OTP — REGISTRATION (new account, both customer + dealer)
+    // =====================================================
+    public function verifyRegistrationOtp(Request $request)
+    {
+        $request->validate([
+            'otp'   => 'required',
+            'email' => 'required|email',
+        ]);
+
+        $user = User::query()->where('email', $request->email)
+            ->where('otp', $request->otp)
+            ->first();
+
+        if (!$user) {
+            return $this->error([], 'Invalid OTP', 400);
+        }
+
+        if ($user->otp_expired_at < Carbon::now()) {
+            $user->update(['otp' => null, 'otp_expired_at' => null]);
+            return $this->error([], 'OTP expired', 400);
+        }
+
+        $user->otp                 = null;
+        $user->otp_expired_at      = null;
+        $user->otp_verified_at     = Carbon::now();
+        $user->account_verified_at = Carbon::now();
+
+        // Customers go active immediately. Dealers stay pending for admin approval.
+        if ($user->hasRole('customer')) {
+            $user->status = 'active';
+        }
+
+        $user->save();
+        $user->update(['last_login_at' => now()]);
+
+        $token = Auth::guard('api')->login($user);
+
+        $response = [
+            'id'     => $user->id,
+            'token'  => $token,
+            'name'   => $user->name,
+            'email'  => $user->email,
+            'role'   => $user->getRoleNames()->first(),
+            'status' => $user->status,
+        ];
+
+        if ($user->hasRole('dealer')) {
+            $response['requires_approval'] = true; // frontend → "Application Under Review"
+        }
+
+        return $this->success($response, 'Account verified successfully', 200);
+    }
+
+
+    // =====================================================
+    // LOGOUT (unchanged)
+    // =====================================================
     public function logout()
     {
         try {
-            // Get token from request
             $token = JWTAuth::getToken();
 
             if (!$token) {
                 return $this->error([], 'Token not provided', 401);
             }
 
-            // Invalidate token
             JWTAuth::invalidate($token);
 
             return $this->success([], 'Successfully logged out', 200);
@@ -143,53 +273,41 @@ class AuthController extends Controller
     }
 
 
-
+    // =====================================================
+    // SEND OTP (forgot password) — refactored to share the helper
+    // =====================================================
     public function sendOtp(Request $request)
     {
-        // Validate incoming email
         $request->validate([
             'email' => 'required|email',
         ]);
 
-        // Check if user exists
-        $user = User::where('email', $request->email)->first();
+        $user = User::query()->where('email', $request->email)->first();
 
         if (!$user) {
             return $this->error([], 'User with this email does not exist.', 404);
         }
 
-        // Generate OTP and expiry
-        $otp = rand(1000, 9999);
-        $expiresAt = Carbon::now()->addMinutes(15);
+        $otp = $this->issueOtp($user);
 
-        // Save OTP and expiry to user
-        $user->update([
-            'otp' => $otp,
-            'otp_expired_at' => $expiresAt,
-        ]);
-
-        // Send OTP via email
-        // Mail::to($user->email)->send(new OtpSend($otp)); // Temporary comment
-
-        // Return success response (without exposing OTP in production)
         return $this->success([
             'email' => $user->email,
-            'otp' => $otp, // Remove this line in production
-            'expires_at' => $expiresAt,
+            'otp'   => $otp, // Remove this line in production
         ], 'OTP sent successfully.', 200);
     }
 
 
-
+    // =====================================================
+    // VERIFY OTP — PASSWORD RESET (unchanged)
+    // =====================================================
     public function verifyOtp(Request $request)
     {
-
         $request->validate([
-            'otp' => 'required',
+            'otp'   => 'required',
             'email' => 'required|email',
         ]);
 
-        $user = User::where('email', $request->email)->where('otp', $request->otp)->first();
+        $user = User::query()->where('email', $request->email)->where('otp', $request->otp)->first();
 
         if (!$user) {
             return $this->error([], 'Invalid otp', 400);
@@ -222,6 +340,9 @@ class AuthController extends Controller
     }
 
 
+    // =====================================================
+    // RESET PASSWORD (unchanged)
+    // =====================================================
     public function resetPassword(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -247,16 +368,14 @@ class AuthController extends Controller
             return $this->error([], 'Token expired.', 400);
         }
 
-        $user = User::where('email', $request->email)->first();
+        $user = User::query()->where('email', $request->email)->first();
 
         $user->password = bcrypt($request->password);
         $user->save();
 
-        // Attempt login with email and password
         $credentials = $request->only('email', 'password');
         $token = Auth::guard('api')->attempt($credentials);
 
-        // Format user data
         $userData = [
             'id'     => $user->id,
             'token'  => $token,
@@ -265,16 +384,17 @@ class AuthController extends Controller
             'avatar' => asset($user->avatar == null ? 'user.png' : $user->avatar),
         ];
 
-        // Invalidate token after use
         DB::table('password_reset_tokens')->where('email', $request->email)->delete();
 
         return $this->success($userData, 'Login Successful', 200);
     }
 
 
+    // =====================================================
+    // FCM TOKENS (unchanged)
+    // =====================================================
     public function storeFcmToken(Request $request)
     {
-        // dd($request->all());
         $validator = Validator::make($request->all(), [
             'device_id' => 'required|string',
             'token' => 'required|string',
@@ -286,7 +406,6 @@ class AuthController extends Controller
 
         $user = Auth::guard('api')->user();
 
-        // Check if device exists
         $existing = $user->fcmTokens()->where('device_id', $request->device_id)->first();
 
         if ($existing) {
@@ -323,6 +442,10 @@ class AuthController extends Controller
         return $this->success([], 'FCM token deleted successfully', 200);
     }
 
+
+    // =====================================================
+    // DELETE USER (unchanged)
+    // =====================================================
     public function deleteUser(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -334,19 +457,16 @@ class AuthController extends Controller
             return $this->error($validator->errors(), $validator->errors()->first(), 422);
         }
 
-        // Match credentials
         $credentials = $request->only('email', 'password');
 
         if (! Auth::guard('api')->attempt($credentials)) {
             return $this->error([], 'Invalid email or password', 401);
         }
 
-        // Match password
         if (! Hash::check($request->password, Auth::guard('api')->user()->password)) {
             return $this->error([], 'Invalid email or password', 401);
         }
 
-        // Update user
         $user = Auth::guard('api')->user();
 
         if (!$user) {
@@ -356,5 +476,23 @@ class AuthController extends Controller
         $user->delete();
 
         return $this->success([], 'User deleted successfully', 200);
+    }
+
+
+    // =====================================================
+    // PRIVATE HELPER
+    // =====================================================
+    private function issueOtp(User $user): int
+    {
+        $otp = rand(1000, 9999);
+
+        $user->update([
+            'otp'            => $otp,
+            'otp_expired_at' => Carbon::now()->addMinutes(15),
+        ]);
+
+        // Mail::to($user->email)->send(new OtpSend($otp)); // enable in production
+
+        return $otp;
     }
 }

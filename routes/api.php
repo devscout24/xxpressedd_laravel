@@ -6,24 +6,57 @@ use App\Http\Controllers\API\HelpCenterController;
 use App\Http\Controllers\API\NotificationController;
 use App\Http\Controllers\API\PolicyController;
 use App\Http\Controllers\API\ProfileController;
-use Illuminate\Http\Request;
+use App\Http\Controllers\API\DealerAuthController;
 use Illuminate\Support\Facades\Route;
 
+// =====================================================
+// SHARED (password reset, works for any role)
+// =====================================================
 Route::controller(AuthController::class)->group(function () {
-    Route::post('/user-signup', 'signup');
-    Route::post('/user-signin', 'signin');
-    Route::post('/user-logout', 'logout');
-    Route::post('/user-delete', 'deleteUser');
-
-    // Store FCM Token
-    Route::post('/store-user-fcm-token', 'storeFcmToken');
-    Route::post('/delete-user-fcm-token', 'deleteFcmToken');
-
-    // OTP verify
     Route::post('/forgot-password', 'sendOtp');
-    Route::post('/verify-otp', 'verifyOtp');
+    Route::post('/verify-otp', 'verifyOtp');        // password reset OTP
     Route::post('/reset-password', 'resetPassword');
 });
+
+// =====================================================
+// AUTHENTICATED — any logged-in user
+// =====================================================
+Route::middleware('auth:api')->group(function () {
+    Route::post('/user-logout', [AuthController::class, 'logout']);
+    Route::post('/user-delete', [AuthController::class, 'deleteUser']);
+    Route::post('/store-user-fcm-token', [AuthController::class, 'storeFcmToken']);
+    Route::post('/delete-user-fcm-token', [AuthController::class, 'deleteFcmToken']);
+});
+
+// =====================================================
+// CUSTOMER
+// =====================================================
+Route::controller(AuthController::class)->prefix('customer')->group(function () {
+    Route::post('/signup', 'signup');
+    Route::post('/signin', 'signin');
+    Route::post('/guest-login', 'guestLogin');
+    Route::post('/verify-registration-otp', 'verifyRegistrationOtp');
+});
+
+Route::post('/customer/complete-guest-account', [AuthController::class, 'completeGuestAccount'])
+    ->middleware('auth:api');
+
+// =====================================================
+// DEALER
+// =====================================================
+Route::controller(DealerAuthController::class)->prefix('dealer')->group(function () {
+    Route::post('/signup', 'signup');
+    Route::post('/signin', 'signin');
+});
+
+Route::post('/dealer/verify-registration-otp', [AuthController::class, 'verifyRegistrationOtp']);
+
+Route::post('/dealer/upload-documents', [DealerAuthController::class, 'uploadDocuments'])
+    ->middleware('auth:api');
+
+// =====================================================
+// DEALER
+// =====================================================
 
 Route::controller(ProfileController::class)->middleware('auth:api')->group(function () {
     Route::get('/user-profile', 'profile');
@@ -63,9 +96,3 @@ Route::controller(PolicyController::class)->middleware('auth:api')->group(functi
 Route::controller(DashboardController::class)->middleware('auth:api')->group(function () {
     Route::get('/dashboard-provider', 'dashboardProvider');
 });
-
-
-
-
-
-

@@ -21,7 +21,7 @@ return new class extends Migration
             $table->string('phone', 20)->nullable();
             $table->string('address', 255)->nullable();
             // Email fields for verification and change requests
-            $table->string('email', 100)->unique();
+            $table->string('email', 255)->unique();
             $table->timestamp('email_verified_at')->nullable();
             $table->string('email_change_token')->nullable();
             $table->timestamp('email_change_token_expires_at')->nullable();

@@ -33,7 +33,7 @@ return new class extends Migration
             $table->string('country');
 
             // Business Details
-            $table->string('dealer_license_number');
+            $table->string('dealer_license_number')->unique();
             $table->integer('years_in_business')->nullable();
 
             // Vehicle Interests
